@@ -20,7 +20,7 @@ jobs:
           edition = "2021"
 
           [dependencies]
-          tao = "0.34"
+          tao = "0.38"
           wry = { version = "0.58", features = ["mac-proxy"] }
 
           [profile.release]
