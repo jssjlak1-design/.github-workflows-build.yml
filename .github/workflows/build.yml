@@ -1,0 +1,392 @@
+name: build-exe
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - name: Create project files
+        shell: bash
+        run: |
+          mkdir -p src
+          cat > Cargo.toml <<'END_OF_FILE'
+          [package]
+          name = "rust-browser"
+          version = "0.1.0"
+          edition = "2021"
+
+          [dependencies]
+          tao = "0.34"
+          wry = { version = "0.58", features = ["mac-proxy"] }
+
+          [profile.release]
+          opt-level = 3
+          lto = true
+          codegen-units = 1
+          panic = "abort"
+          strip = true
+          END_OF_FILE
+          cat > src/main.rs <<'END_OF_FILE'
+          #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+          mod proxy;
+
+          use tao::{
+              event::{Event, WindowEvent},
+              event_loop::{ControlFlow, EventLoopBuilder},
+              window::WindowBuilder,
+          };
+          use wry::{NewWindowResponse, ProxyConfig, ProxyEndpoint, WebViewBuilder};
+
+          const HOME: &str = "https://duckduckgo.com/?k1=-1"; // k1=-1: без рекламы в поиске
+
+          /// Ctrl+L — адресная строка, Alt+←/→ — назад/вперёд, Ctrl+R — обновить.
+          const SCRIPT: &str = r#"
+          (() => {
+            window.open = () => null; // всплывающие окна
+            addEventListener('click', e => {
+              const a = e.target.closest && e.target.closest('a[target=_blank]');
+              if (a) a.target = '_self';
+            }, true);
+            if (window !== top) return;
+            let host = null;
+            function bar() {
+              if (host) { host.remove(); host = null; return; }
+              host = document.createElement('div');
+              const root = host.attachShadow({ mode: 'closed' });
+              const input = document.createElement('input');
+              input.placeholder = 'Адрес или поиск в DuckDuckGo';
+              input.value = location.href;
+              input.style.cssText = 'position:fixed;top:8px;left:10%;width:80%;z-index:2147483647;' +
+                'padding:10px;font:16px sans-serif;border:2px solid #de5833;border-radius:8px;' +
+                'background:#fff;color:#000';
+              input.addEventListener('keydown', e => {
+                e.stopPropagation();
+                if (e.key === 'Enter') window.ipc.postMessage(input.value);
+                if (e.key === 'Escape') bar();
+              });
+              root.append(input);
+              document.documentElement.append(host);
+              input.focus();
+              input.select();
+            }
+            addEventListener('keydown', e => {
+              if (e.ctrlKey && e.code === 'KeyL') { e.preventDefault(); bar(); }
+              else if (e.ctrlKey && e.code === 'KeyR') { e.preventDefault(); location.reload(); }
+              else if (e.altKey && e.key === 'ArrowLeft') history.back();
+              else if (e.altKey && e.key === 'ArrowRight') history.forward();
+            }, true);
+          })();
+          "#;
+
+          /// Превращает ввод пользователя в адрес или поисковый запрос.
+          fn to_url(input: &str) -> String {
+              let s = input.trim();
+              if s.is_empty() {
+                  return HOME.into();
+              }
+              if s.starts_with("https://") || s.starts_with("http://") {
+                  return s.into();
+              }
+              if !s.contains(char::is_whitespace) && s.contains('.') {
+                  return format!("https://{s}");
+              }
+              let mut q = String::new();
+              for b in s.bytes() {
+                  match b {
+                      b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => q.push(b as char),
+                      _ => q.push_str(&format!("%{b:02X}")),
+                  }
+              }
+              format!("{HOME}&q={q}")
+          }
+
+          fn main() -> Result<(), Box<dyn std::error::Error>> {
+              let extra = std::fs::read_to_string("blocklist.txt").unwrap_or_default();
+              let port = proxy::start(proxy::Blocklist::new(&extra))?;
+
+              let event_loop = EventLoopBuilder::<String>::with_user_event().build();
+              let window = WindowBuilder::new()
+                  .with_title("Rust Browser")
+                  .build(&event_loop)?;
+
+              let start_url = std::env::args().nth(1).map_or(HOME.into(), |a| to_url(&a));
+              let proxy_events = event_loop.create_proxy();
+
+              let builder = WebViewBuilder::new()
+                  .with_url(start_url)
+                  .with_proxy_config(ProxyConfig::Http(ProxyEndpoint {
+                      host: "127.0.0.1".into(),
+                      port: port.to_string(),
+                  }))
+                  .with_initialization_script(SCRIPT)
+                  .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+                  .with_ipc_handler(move |request| {
+                      let _ = proxy_events.send_event(request.body().clone());
+                  });
+
+              #[cfg(not(target_os = "linux"))]
+              let webview = builder.build(&window)?;
+
+              #[cfg(target_os = "linux")]
+              let webview = {
+                  use tao::platform::unix::WindowExtUnix;
+                  use wry::WebViewBuilderExtUnix;
+                  builder.build_gtk(window.default_vbox().ok_or("нет GTK-контейнера")?)?
+              };
+
+              event_loop.run(move |event, _, control_flow| {
+                  *control_flow = ControlFlow::Wait;
+                  match event {
+                      Event::UserEvent(input) => {
+                          let _ = webview.load_url(&to_url(&input));
+                      }
+                      Event::WindowEvent {
+                          event: WindowEvent::CloseRequested,
+                          ..
+                      } => *control_flow = ControlFlow::Exit,
+                      _ => {}
+                  }
+              })
+          }
+          END_OF_FILE
+          cat > src/proxy.rs <<'END_OF_FILE'
+          //! Локальный прокси: весь трафик браузера идёт через него,
+          //! запросы к рекламным и трекинговым доменам обрываются. Только стандартная библиотека.
+
+          use std::collections::HashSet;
+          use std::io::{self, BufRead, BufReader, Read, Write};
+          use std::net::{Shutdown, TcpListener, TcpStream};
+          use std::sync::Arc;
+          use std::thread;
+
+          const DEFAULT_BLOCKLIST: &str = "
+          doubleclick.net googlesyndication.com googleadservices.com google-analytics.com
+          googletagmanager.com googletagservices.com adservice.google.com amazon-adsystem.com
+          adnxs.com adsrvr.org rubiconproject.com pubmatic.com openx.net criteo.com criteo.net
+          taboola.com outbrain.com scorecardresearch.com quantserve.com hotjar.com mixpanel.com
+          connect.facebook.net an.yandex.ru mc.yandex.ru adfox.ru adriver.ru top-fwz1.mail.ru
+          ad.mail.ru counter.yadro.ru popads.net popcash.net propellerads.com mgid.com
+          ";
+
+          pub struct Blocklist(HashSet<String>);
+
+          impl Blocklist {
+              /// `extra` — свой список: по домену в строке или в формате hosts (0.0.0.0 домен).
+              pub fn new(extra: &str) -> Self {
+                  let mut set: HashSet<String> = DEFAULT_BLOCKLIST
+                      .split_whitespace()
+                      .map(str::to_string)
+                      .collect();
+                  for line in extra.lines() {
+                      let line = line.split('#').next().unwrap_or("");
+                      for word in line.split_whitespace() {
+                          let is_ip = word.parse::<std::net::IpAddr>().is_ok();
+                          if !is_ip && word.contains('.') {
+                              set.insert(word.to_ascii_lowercase());
+                          }
+                      }
+                  }
+                  Self(set)
+              }
+
+              /// Блокирует сам домен и все его поддомены.
+              pub fn is_blocked(&self, host: &str) -> bool {
+                  let host = host.trim_end_matches('.').to_ascii_lowercase();
+                  let mut rest = host.as_str();
+                  loop {
+                      if self.0.contains(rest) {
+                          return true;
+                      }
+                      match rest.split_once('.') {
+                          Some((_, parent)) => rest = parent,
+                          None => return false,
+                      }
+                  }
+              }
+          }
+
+          /// Запускает прокси на свободном локальном порту и возвращает номер порта.
+          pub fn start(blocklist: Blocklist) -> io::Result<u16> {
+              let listener = TcpListener::bind("127.0.0.1:0")?;
+              let port = listener.local_addr()?.port();
+              let blocklist = Arc::new(blocklist);
+              thread::spawn(move || {
+                  for client in listener.incoming().flatten() {
+                      let blocklist = Arc::clone(&blocklist);
+                      thread::spawn(move || {
+                          let _ = handle(client, &blocklist);
+                      });
+                  }
+              });
+              Ok(port)
+          }
+
+          /// "host:port", "host" или "[ipv6]:port" -> (host, port)
+          fn split_host_port(authority: &str, default_port: u16) -> (&str, u16) {
+              match authority.rsplit_once(':') {
+                  Some((h, p)) if !p.contains(']') => (
+                      h.trim_matches(|c| c == '[' || c == ']'),
+                      p.parse().unwrap_or(default_port),
+                  ),
+                  _ => (authority.trim_matches(|c| c == '[' || c == ']'), default_port),
+              }
+          }
+
+          fn handle(mut client: TcpStream, blocklist: &Blocklist) -> io::Result<()> {
+              let mut reader = BufReader::new(client.try_clone()?);
+              let mut head: Vec<String> = Vec::new();
+              {
+                  // Ограничиваем размер заголовков.
+                  let mut limited = (&mut reader).take(64 * 1024);
+                  loop {
+                      let mut line = String::new();
+                      if limited.read_line(&mut line)? == 0 {
+                          return Ok(());
+                      }
+                      if line == "\r\n" {
+                          break;
+                      }
+                      head.push(line);
+                  }
+              }
+
+              let request_line = head.first().cloned().unwrap_or_default();
+              let mut parts = request_line.split_whitespace();
+              let (method, target) = match (parts.next(), parts.next()) {
+                  (Some(m), Some(t)) => (m, t),
+                  _ => return Ok(()),
+              };
+
+              let tunnel = method == "CONNECT";
+              let (authority, path) = if tunnel {
+                  (target, "")
+              } else {
+                  let Some(rest) = target.strip_prefix("http://") else {
+                      return client.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+                  };
+                  let end = rest.find(['/', '?']).unwrap_or(rest.len());
+                  rest.split_at(end)
+              };
+              let authority = authority.rsplit('@').next().unwrap_or(authority);
+              let (host, port) = split_host_port(authority, if tunnel { 443 } else { 80 });
+
+              if blocklist.is_blocked(host) {
+                  return client.write_all(
+                      b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                  );
+              }
+
+              let mut server = match TcpStream::connect((host, port)) {
+                  Ok(s) => s,
+                  Err(_) => {
+                      return client.write_all(
+                          b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                      )
+                  }
+              };
+
+              if tunnel {
+                  client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+              } else {
+                  let slash = if path.starts_with('/') { "" } else { "/" };
+                  let mut request = format!("{method} {slash}{path} HTTP/1.1\r\n");
+                  // Одно соединение — один запрос, иначе следующий запрос обошёл бы фильтр.
+                  let upgrade = head
+                      .iter()
+                      .any(|l| l.to_ascii_lowercase().starts_with("upgrade:"));
+                  for line in &head[1..] {
+                      let lower = line.to_ascii_lowercase();
+                      if lower.starts_with("proxy-") || (!upgrade && lower.starts_with("connection:")) {
+                          continue;
+                      }
+                      request.push_str(line);
+                  }
+                  if !upgrade {
+                      request.push_str("Connection: close\r\n");
+                  }
+                  request.push_str("\r\n");
+                  server.write_all(request.as_bytes())?;
+              }
+
+              let mut server_reader = server.try_clone()?;
+              let upload = thread::spawn(move || {
+                  let _ = io::copy(&mut reader, &mut server);
+                  let _ = server.shutdown(Shutdown::Write);
+              });
+              let _ = io::copy(&mut server_reader, &mut client);
+              let _ = client.shutdown(Shutdown::Both);
+              let _ = upload.join();
+              Ok(())
+          }
+
+          #[cfg(test)]
+          mod tests {
+              use super::*;
+
+              #[test]
+              fn blocks_domain_and_subdomains() {
+                  let b = Blocklist::new("0.0.0.0 bad.example # комментарий\nTracker.test");
+                  assert!(b.is_blocked("doubleclick.net"));
+                  assert!(b.is_blocked("ads.g.DoubleClick.net."));
+                  assert!(b.is_blocked("x.bad.example"));
+                  assert!(b.is_blocked("tracker.test"));
+                  assert!(!b.is_blocked("duckduckgo.com"));
+                  assert!(!b.is_blocked("notdoubleclick.net"));
+                  assert!(!b.is_blocked("0.0.0.0"));
+              }
+
+              #[test]
+              fn parses_authority() {
+                  assert_eq!(split_host_port("a.com:8443", 443), ("a.com", 8443));
+                  assert_eq!(split_host_port("a.com", 80), ("a.com", 80));
+                  assert_eq!(split_host_port("[::1]:81", 80), ("::1", 81));
+                  assert_eq!(split_host_port("[::1]", 80), ("::1", 80));
+              }
+
+              fn ask(port: u16, request: &str) -> String {
+                  let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                  s.write_all(request.as_bytes()).unwrap();
+                  let mut out = String::new();
+                  s.read_to_string(&mut out).unwrap();
+                  out
+              }
+
+              #[test]
+              fn proxies_allowed_and_blocks_listed() {
+                  let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+                  let origin_port = origin.local_addr().unwrap().port();
+                  thread::spawn(move || {
+                      let (mut s, _) = origin.accept().unwrap();
+                      let mut buf = [0u8; 1024];
+                      let n = s.read(&mut buf).unwrap();
+                      assert!(buf[..n].starts_with(b"GET /page HTTP/1.1\r\n"));
+                      s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                          .unwrap();
+                  });
+                  let port = start(Blocklist::new("")).unwrap();
+
+                  let ok = ask(
+                      port,
+                      &format!("GET http://127.0.0.1:{origin_port}/page HTTP/1.1\r\nHost: x\r\n\r\n"),
+                  );
+                  assert!(ok.ends_with("ok"), "{ok}");
+
+                  let http = ask(port, "GET http://ads.doubleclick.net/a HTTP/1.1\r\n\r\n");
+                  assert!(http.starts_with("HTTP/1.1 403"), "{http}");
+
+                  let https = ask(port, "CONNECT mc.yandex.ru:443 HTTP/1.1\r\n\r\n");
+                  assert!(https.starts_with("HTTP/1.1 403"), "{https}");
+              }
+          }
+          END_OF_FILE
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-browser-windows
+          path: target/release/rust-browser.exe
+          if-no-files-found: error
